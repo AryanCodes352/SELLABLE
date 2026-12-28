@@ -104,7 +104,7 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def reply(self, code, value=None, html=False):
+    def reply(self, code, value=None, html=False, *, headers=None):
         body = value if html else b"" if value is None else json.dumps(value).encode()
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8" if html else "application/json")
@@ -112,6 +112,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Security-Policy", "default-src 'none'; connect-src 'self'; "
                          "style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'")
         self.send_header("Content-Length", str(len(body)))
+        for name, header_value in (headers or {}).items():
+            self.send_header(name, header_value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -124,7 +126,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403)
         if self.path == "/":
             return self.reply(200, Path(__file__).with_name("review.html").read_bytes(), True)
-        self.reply(405 if self.path == "/mcp" else 404)
+        if self.path == "/mcp":
+            return self.reply(405, {"error": "Use POST for /mcp"}, headers={"Allow": "POST"})
+        self.reply(404)
 
     def do_POST(self):
         if not self.allowed():
@@ -133,11 +137,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404)
         key = self.server.agent if self.path == "/mcp" else self.server.operator
         if not hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + key).encode()):
-            return self.reply(401)
+            return self.reply(401, {"error": "Invalid or missing bearer token"},
+                              headers={"WWW-Authenticate": "Bearer"})
         try:
             size = int(self.headers.get("Content-Length", "0"))
-            if not 0 < size <= 65536 or self.headers.get_content_type() != "application/json":
-                return self.reply(400)
+        except ValueError:
+            return self.reply(400, {"error": "Invalid Content-Length"})
+        if size <= 0:
+            return self.reply(400, {"error": "Invalid or missing Content-Length"})
+        if size > 65536:
+            return self.reply(413, {"error": "Request body size exceeds 64 KB"})
+        if self.headers.get_content_type() != "application/json":
+            return self.reply(400, {"error": "Content-Type must be application/json"})
+        try:
             msg = json.loads(self.rfile.read(size))
             if not isinstance(msg, dict):
                 return self.reply(400)
