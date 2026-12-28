@@ -1,5 +1,8 @@
 import errno
+import json
 import subprocess
+import threading
+from http.client import HTTPConnection
 
 import pytest
 
@@ -167,3 +170,85 @@ def test_initialize_refuses_case_insensitive_category_overlap():
     products = {"A1": {"category": "office"}}
     with pytest.raises(ValueError, match="category office is both allowed and forbidden"):
         merchant.initialize(products, 1000, [" Office"], ["office "], 24)
+
+
+@pytest.fixture
+def merchant_http(tmp_path, monkeypatch):
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path))
+    with merchant.ThreadingHTTPServer(("127.0.0.1", 0), merchant.Handler) as http:
+        http.agent = "a" * 32
+        http.operator = "b" * 32
+        worker = threading.Thread(target=http.serve_forever, daemon=True)
+        worker.start()
+        client = HTTPConnection("127.0.0.1", http.server_port, timeout=5)
+        try:
+            yield client
+        finally:
+            client.close()
+            http.shutdown()
+            worker.join()
+
+
+def test_merchant_get_mcp(merchant_http):
+    merchant_http.request("GET", "/mcp")
+    response = merchant_http.getresponse()
+    assert response.status == 405
+    assert response.getheader("Allow") == "POST"
+    assert json.loads(response.read())["error"]
+
+
+@pytest.mark.parametrize("path", ["/mcp", "/reviews", "/decide"])
+def test_merchant_wrong_token(merchant_http, path):
+    secret = "wrong-token"
+    body = "private-body"
+    merchant_http.request("POST", path, body, {
+        "Authorization": f"Bearer {secret}", "Content-Type": "application/json",
+    })
+    response = merchant_http.getresponse()
+    assert response.status == 401
+    assert response.getheader("WWW-Authenticate") == "Bearer"
+    raw = response.read()
+    assert json.loads(raw)["error"]
+    assert secret.encode() not in raw
+    assert body.encode() not in raw
+
+
+@pytest.mark.parametrize(("length", "content_type", "status", "reason"), [
+    ("65537", "application/json", 413, "size"),
+    ("0", "application/json", 400, "length"),
+    ("-1", "application/json", 400, "length"),
+    ("invalid", "application/json", 400, "length"),
+    (None, "application/json", 400, "length"),
+    ("2", "text/plain", 400, "Content-Type"),
+])
+def test_merchant_invalid_request(merchant_http, length, content_type, status, reason):
+    merchant_http.putrequest("POST", "/mcp")
+    merchant_http.putheader("Authorization", "Bearer " + "a" * 32)
+    merchant_http.putheader("Content-Type", content_type)
+    if length is not None:
+        merchant_http.putheader("Content-Length", length)
+    # The handler should reject before attempting to read an invalid body.
+    merchant_http.endheaders()
+    response = merchant_http.getresponse()
+    assert response.status == status
+    assert response.getheader("Content-Type") == "application/json"
+    assert reason.lower() in json.loads(response.read())["error"].lower()
+
+
+def test_merchant_valid_requests_unchanged(merchant_http):
+    merchant_http.request("GET", "/")
+    response = merchant_http.getresponse()
+    assert response.status == 200
+    assert response.getheader("Allow") is None
+    assert response.getheader("Content-Type").startswith("text/html")
+    assert response.read()
+
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"})
+    merchant_http.request("POST", "/mcp", body, {
+        "Authorization": "Bearer " + "a" * 32,
+        "Content-Type": "application/json",
+    })
+    response = merchant_http.getresponse()
+    assert response.status == 200
+    assert response.getheader("WWW-Authenticate") is None
+    assert json.loads(response.read()) == {"jsonrpc": "2.0", "id": 1, "result": {}}
